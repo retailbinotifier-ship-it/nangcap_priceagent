@@ -1,0 +1,89 @@
+name: Publish PriceAgent release
+
+on:
+  push:
+    branches:
+      - copilot/publish-priceagent-1.2.30
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    runs-on: self-hosted
+    steps:
+      - name: Publish verified 1.2.30 package to API release folder
+        shell: powershell
+        env:
+          DEPLOY_TOKEN: ${{ secrets.DEPLOY_TOKEN }}
+        run: |
+          $version = '1.2.30'
+          $expectedVersion = '1.2.29'
+          $releaseDir = 'D:\RetailBI.Releases\agent'
+          $expectedSha = '<SHA256_MOI_CUA_FILE_1.2.30>'
+
+          if ([string]::IsNullOrWhiteSpace($env:DEPLOY_TOKEN)) {
+            throw 'DEPLOY_TOKEN is not configured for this workflow.'
+          }
+
+          $workDir = Join-Path $env:RUNNER_TEMP "priceagent-release-$env:GITHUB_RUN_ID"
+          $repoDir = Join-Path $workDir 'repo'
+          $repoUrl = "https://${env:DEPLOY_TOKEN}@github.com/retailbinotifier-ship-it/RetailBI.V2.git"
+          & git clone --depth 1 -b 'copilot/publish-priceagent-1.2.30' $repoUrl $repoDir
+          if ($LASTEXITCODE -ne 0) {
+            throw 'Could not clone the release branch.'
+          }
+
+          $source = Join-Path $repoDir 'RetailBI\deploy\priceagent\RetailBI_PriceAgent_1.2.30_UPDATE.zip'
+          if (-not (Test-Path $source)) {
+            throw 'The verified update package is missing from the release branch.'
+          }
+          if (-not (Test-Path $releaseDir)) {
+            throw "API release directory is not available: $releaseDir"
+          }
+
+          $manifestPath = Join-Path $releaseDir 'latest.json'
+          if (-not (Test-Path $manifestPath)) {
+            throw "Current release manifest is missing: $manifestPath"
+          }
+          $current = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
+          if ($current.version -ne $expectedVersion) {
+            throw "Expected current agent release $expectedVersion; found $($current.version). Refusing to overwrite."
+          }
+
+          $fileName = "RetailBI_agent_$version.zip"
+          $destination = Join-Path $releaseDir $fileName
+          $temporaryZip = "$destination.tmp"
+          $sourceHash = (Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($sourceHash -ne $expectedSha) {
+            throw "Source package SHA-256 does not match the verified build."
+          }
+
+          Copy-Item -LiteralPath $source -Destination $temporaryZip -Force
+          $copiedHash = (Get-FileHash -LiteralPath $temporaryZip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($copiedHash -ne $expectedSha) {
+            Remove-Item -LiteralPath $temporaryZip -Force
+            throw "Copied package SHA-256 does not match the verified build."
+          }
+          Move-Item -LiteralPath $temporaryZip -Destination $destination -Force
+
+          $release = [ordered]@{
+            product = 'agent'
+            version = $version
+            fileName = $fileName
+            sizeBytes = (Get-Item -LiteralPath $destination).Length
+            sha256 = $expectedSha
+            notes = 'PriceAgent 1.2.30: Sửa lỗi API Key và cập nhật chuỗi kết nối PostgreSQL'
+            publishedAt = (Get-Date).ToString('yyyy-MM-ddTHH:mm:sszzz')
+          }
+          $json = ConvertTo-Json -InputObject $release -Depth 4
+          $temporaryManifest = "$manifestPath.tmp"
+          $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+          [System.IO.File]::WriteAllText($temporaryManifest, $json, $utf8NoBom)
+          Move-Item -LiteralPath $temporaryManifest -Destination $manifestPath -Force
+
+          $published = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
+          if ($published.version -ne $version -or $published.sha256 -ne $expectedSha) {
+            throw "Published manifest verification failed."
+          }
+          Write-Host "Published PriceAgent $version ($fileName, $expectedSha)"
